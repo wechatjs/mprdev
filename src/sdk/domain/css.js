@@ -6,12 +6,21 @@ import { Event } from './protocol';
 import BaseDomain from './domain';
 import Page from './page';
 
+const STYLE_SOURCE_TIMEOUT = 10000;
+
 export default class CSS extends BaseDomain {
   namespace = 'CSS';
 
   // css样式集合
   styles = new Map();
   styleRules = new Map();
+  // 已下发给devtools的样式表header
+  styleSheetHeaders = new Map();
+  // 正在加载源码或解析规则的样式表
+  sourceLoading = new Map();
+  rulesLoading = new Map();
+  // 等待已登记的内联样式表下发header
+  headersReady = Promise.resolve();
 
   // css样式表的唯一id
   styleSheetId = 1;
@@ -169,27 +178,41 @@ export default class CSS extends BaseDomain {
 
   /**
    * 启用CSS域
+   * 登记样式表并异步准备header，规则解析延后到查询匹配样式时再做，
+   * 避免在enable里同步解析全部样式造成主线程长阻塞（大页面会触发webview重建）
    * @public
    */
   enable() {
-    this.sendCacheStyles();
     this.collectStyles();
   }
 
   /**
-   * 返回已收集过的样式文件
+   * 收集页面的所有样式表
    * @private
    */
-  sendCacheStyles() {
-    for (const styleSheetId of this.styles.keys()) {
-      const content = this.styles.get(styleSheetId);
-      const style = stylesheet.getStyleSheetById(styleSheetId);
-      const sourceURL = getAbsolutePath(style.href || location.href);
+  collectStyles() {
+    const inlineSheets = [];
+    Array.from(document.styleSheets).forEach((style) => {
+      const header = this.styleSheetHeaders.get(style.styleSheetId);
+      if (header) {
+        // 重新enable时直接重发已登记过的header
+        this.send({ method: Event.styleSheetAdded, params: { header } });
+        return;
+      }
+      if (style.styleSheetId) return;
+
+      const styleSheetId = this.getStyleSheetId();
+      stylesheet.setStyleSheet(styleSheetId, style);
+      style.styleSheetId = styleSheetId;
+
+      const sourceURL = getAbsolutePath(style.href);
       if (sourceURL) {
-        this.send({
-          method: Event.styleSheetAdded,
-          params: {
-            header: {
+        new Promise((resolve) => setTimeout(resolve))
+          .then(() => this.ensureSource(styleSheetId))
+          .then((content) => {
+            if (!Array.prototype.includes.call(document.styleSheets, style)) return;
+            const lines = (content || '').split('\n');
+            this.sendStyleSheetHeader({
               frameId: Page.MAINFRAME_ID,
               styleSheetId,
               sourceURL,
@@ -197,109 +220,139 @@ export default class CSS extends BaseDomain {
               disabled: false,
               isConstructed: false,
               isInline: false,
-              isMutable: true,
-              length: content.length,
+              isMutable: false,
+              length: content?.length || 0,
               startLine: 0,
-              endLine: content.split('\n').length - 1,
+              endLine: lines.length - 1,
               startColumn: 0,
-              endColumn: content.split('\n').length - content.lastIndexOf('\n') - 1 - 1,
+              endColumn: lines[lines.length - 1].length,
               title: style.title,
-            }
-          }
-        });
-      }
-    }
-  }
-
-  /**
-   * 收集页面的所有样式
-   * @private
-   */
-  collectStyles() {
-    const styleSheets = Array.from(document.styleSheets);
-    styleSheets.forEach((style) => {
-      if (!style.styleSheetId) {
-        const styleSheetId = this.getStyleSheetId();
-        const sourceURL = getAbsolutePath(style.href);
-        stylesheet.setStyleSheet(styleSheetId, style);
-        style.styleSheetId = styleSheetId;
-        if (sourceURL) {
-          this.fetchStyleSource(styleSheetId, sourceURL, (content) => {
-            this.send({
-              method: Event.styleSheetAdded,
-              params: {
-                header: {
-                  frameId: Page.MAINFRAME_ID,
-                  styleSheetId,
-                  sourceURL,
-                  origin: 'regular',
-                  disabled: false,
-                  isConstructed: false,
-                  isInline: false,
-                  isMutable: false,
-                  length: content.length,
-                  startLine: 0,
-                  endLine: content.split('\n').length - 1,
-                  startColumn: 0,
-                  endColumn: content.split('\n').length - content.lastIndexOf('\n') - 1 - 1,
-                  title: style.title,
-                }
-              }
             });
-          });
-        } else if (style.ownerNode?.innerHTML) {
-          const content = style.ownerNode?.innerHTML;
-          this.styles.set(styleSheetId, content);
-          this.styleRules.set(styleSheetId, this.parseStyleRules(content));
-          const htmlContent = document.documentElement.outerHTML;
-          const index = htmlContent.indexOf(content);
-          const leftExcludes = htmlContent.substring(0, index).split('\n');
-          const leftIncludes = (leftExcludes.join('\n') + content).split('\n');
-          this.send({
-            method: Event.styleSheetAdded,
-            params: {
-              header: {
-                frameId: Page.MAINFRAME_ID,
-                styleSheetId,
-                sourceURL: location.href,
-                origin: 'regular',
-                disabled: false,
-                isConstructed: false,
-                isInline: true,
-                isMutable: false,
-                length: content.length,
-                startLine: leftExcludes.length - 1,
-                startColumn: leftExcludes[leftExcludes.length - 1].length,
-                endLine: leftIncludes.length - 1,
-                endColumn: leftIncludes[leftIncludes.length - 1].length,
-                title: style.title,
-              }
-            }
-          });
-        }
+          }).catch((error) => console.warn('[RemoteDev][CSS]', error));
+      } else {
+        inlineSheets.push({ styleSheetId, style });
       }
     });
+    this.sendInlineStyleSheetHeaders(inlineSheets);
   }
 
   /**
-   * 拉取css文件源内容
+   * 下发样式表header
    * @private
-   * @param {Number} styleSheetId 样式文件id
-   * @param {String} url 样式文件url地址
-   * @param {Function} callback 回调
+   * @param {Object} header 样式表header
    */
-  fetchStyleSource(styleSheetId, url, callback) {
-    const onload = (xhr) => {
-      const content = xhr.responseText;
+  sendStyleSheetHeader(header) {
+    this.styleSheetHeaders.set(header.styleSheetId, header);
+    this.send({ method: Event.styleSheetAdded, params: { header } });
+  }
+
+  /**
+   * 下发内联样式表的header
+   * 内联样式在文档中的行列号需要序列化整个文档来定位，这里只序列化一次，
+   * 且放到下一个宏任务执行，避免阻塞CSS.enable的响应
+   * @private
+   * @param {Array} inlineSheets 内联样式表
+   */
+  sendInlineStyleSheetHeaders(inlineSheets) {
+    if (!inlineSheets.length) return;
+    const pending = new Promise((resolve) => {
+      setTimeout(resolve);
+    }).then(() => {
+      const activeSheets = new Set(Array.from(document.styleSheets));
+      const htmlContent = document.documentElement.outerHTML;
+      inlineSheets.forEach(({ styleSheetId, style }) => {
+        if (!activeSheets.has(style)) return;
+        const content = style.ownerNode?.innerHTML || '';
+        this.styles.set(styleSheetId, content);
+        const index = htmlContent.indexOf(content);
+        const leftExcludes = htmlContent.substring(0, index).split('\n');
+        const leftIncludes = (leftExcludes.join('\n') + content).split('\n');
+        this.sendStyleSheetHeader({
+          frameId: Page.MAINFRAME_ID,
+          styleSheetId,
+          sourceURL: location.href,
+          origin: 'regular',
+          disabled: false,
+          isConstructed: false,
+          isInline: true,
+          isMutable: false,
+          length: content.length,
+          startLine: leftExcludes.length - 1,
+          startColumn: leftExcludes[leftExcludes.length - 1].length,
+          endLine: leftIncludes.length - 1,
+          endColumn: leftIncludes[leftIncludes.length - 1].length,
+          title: style.title,
+        });
+      });
+    }).catch((error) => console.warn('[RemoteDev][CSS]', error));
+    this.headersReady = Promise.all([this.headersReady, pending]).then(() => undefined);
+  }
+
+  /**
+   * 读取原始源码，不等待规则解析
+   * @private
+   */
+  ensureSource(styleSheetId) {
+    if (this.styles.has(styleSheetId)) return Promise.resolve(this.styles.get(styleSheetId));
+    const pending = this.sourceLoading.get(styleSheetId);
+    if (pending) return pending;
+
+    const style = stylesheet.getStyleSheetById(styleSheetId);
+    if (!style) return Promise.resolve();
+    if (!style.href) return Promise.resolve(style.ownerNode?.innerHTML || '');
+
+    const loading = new Promise((resolve) => {
+      const onerror = () => {
+        clearTimeout(timer);
+        resolve(undefined);
+      };
+      const timer = setTimeout(onerror, STYLE_SOURCE_TIMEOUT);
+      try {
+        const url = getAbsolutePath(style.href);
+        requestSource(url, 'Stylesheet', (xhr) => {
+          clearTimeout(timer);
+          resolve(xhr.responseText);
+        }, onerror);
+      } catch (error) {
+        onerror();
+      }
+    }).then((content) => {
+      this.sourceLoading.delete(styleSheetId);
       this.styles.set(styleSheetId, content);
-      this.styleRules.set(styleSheetId, this.parseStyleRules(content));
-      if (typeof callback === 'function') callback(content);
-    };
-    const onerror = () => {
-      this.styles.set(styleSheetId, 'Cannot get style source code');
-      this.styleRules.set(styleSheetId, this.parseStyleRules(''));
-    };
-    requestSource(url, 'Stylesheet', onload, onerror);
+      return content;
+    });
+    this.sourceLoading.set(styleSheetId, loading);
+    return loading;
+  }
+
+  /**
+   * 按样式表分批解析，单张表解析失败时保留源码并跳过其规则
+   * @private
+   */
+  ensureStyleRules(styleSheetId) {
+    if (this.styleRules.has(styleSheetId)) return Promise.resolve();
+    const pending = this.rulesLoading.get(styleSheetId);
+    if (pending) return pending;
+
+    const loading = this.ensureSource(styleSheetId).then((content) => new Promise((resolve) => {
+      setTimeout(resolve, 0, content);
+    })).then((content) => {
+      if (!this.styleRules.has(styleSheetId)) {
+        this.styleRules.set(styleSheetId, this.tryParseStyleRules(content) || []);
+      }
+      this.rulesLoading.delete(styleSheetId);
+    });
+    this.rulesLoading.set(styleSheetId, loading);
+    return loading;
+  }
+
+  tryParseStyleRules(content) {
+    if (content === undefined) return;
+    try {
+      return this.parseStyleRules(content);
+    } catch (error) {
+      console.warn('[RemoteDev][CSS]', error);
+    }
   }
 
   /**
@@ -434,12 +487,17 @@ export default class CSS extends BaseDomain {
    * @param {Object} params
    * @param {Number} params.nodeId DOM节点id
    */
-  getMatchedStylesForNode({ nodeId }) {
+  async getMatchedStylesForNode({ nodeId }) {
     const node = nodes.getNodeById(nodeId);
-    if (!(node instanceof Element) && !(['::before', '::after'].includes(node.nodeName?.toLowerCase()))) return;
+    if (!(node instanceof Element) && !(['::before', '::after'].includes(node?.nodeName?.toLowerCase()))) return;
+
+    // 外链在源码就绪后下发header，DevTools收到事件会重新查询，不在这里等待网络。
+    await this.headersReady;
+    const styleSheets = Array.from(document.styleSheets).filter((style) => this.styleSheetHeaders.has(style.styleSheetId));
+    await Promise.all(styleSheets.map((style) => this.ensureStyleRules(style.styleSheetId)));
+    if (nodes.getNodeById(nodeId) !== node) return;
 
     const matchedCSSRules = [];
-    const styleSheets = Array.from(document.styleSheets);
     const pushMatchedCSSRules = (styleSheetId, rule) => {
       if (rule.media && rule.media.length && !rule.media.find((query) => window.matchMedia(query.text).matches)) return;
       if (
@@ -541,10 +599,9 @@ export default class CSS extends BaseDomain {
    * @param {Object} params
    * @param {Number} params.styleSheetId 样式id
    */
-  getStyleSheetText({ styleSheetId }) {
-    return {
-      text: this.styles.get(styleSheetId),
-    };
+  async getStyleSheetText({ styleSheetId }) {
+    const text = await this.ensureSource(styleSheetId);
+    return { text: text ?? 'Cannot get style source code' };
   }
 
   /**
@@ -555,13 +612,15 @@ export default class CSS extends BaseDomain {
    * @param {String} edits.text
    * @param {Object} edits.range
    */
-  setStyleTexts({ edits }) {
+  async setStyleTexts({ edits }) {
+    await Promise.all(edits.map(({ styleSheetId }) => this.ensureSource(styleSheetId)));
     const styles = edits.map((edit) => {
       const { styleSheetId, range } = edit;
       const text = edit.text.replace(/;+/g, ';');
       const nodeId = stylesheet.getInlineStyleNodeId(styleSheetId);
       if (nodeId) {
         const node = nodes.getNodeById(nodeId);
+        if (!(node instanceof Element)) return { styleSheetId };
         node.setAttribute('style', text);
         return this.getInlineStylesForNode({ nodeId }).inlineStyle;
       }
@@ -577,10 +636,10 @@ export default class CSS extends BaseDomain {
           ...lines.slice(range.endLine + 1),
         ].join('\n');
 
+        const rules = this.tryParseStyleRules(newContent);
+        if (!rules) return { styleSheetId };
         this.styles.set(styleSheetId, newContent);
-        this.styleRules.set(styleSheetId, this.parseStyleRules(newContent));
-
-        const rules = this.styleRules.get(styleSheetId);
+        this.styleRules.set(styleSheetId, rules);
         if (rules) {
           const newRule = rules.find((rule) => rule.range.startLine === range.startLine
             && rule.range.startColumn === range.startColumn);
@@ -648,7 +707,8 @@ export default class CSS extends BaseDomain {
    * 新增selector->cssText规则
    * @public
    */
-  addRule({ styleSheetId, ruleText, location }) {
+  async addRule({ styleSheetId, ruleText, location }) {
+    await this.ensureSource(styleSheetId);
     const styleSheet = stylesheet.getStyleSheetById(styleSheetId);
     const content = this.styles.get(styleSheetId);
     if (styleSheet && content) {
@@ -660,10 +720,10 @@ export default class CSS extends BaseDomain {
         ...lines.slice(location.endLine + 1),
       ].join('\n');
 
+      const rules = this.tryParseStyleRules(newContent);
+      if (!rules) return;
       this.styles.set(styleSheetId, newContent);
-      this.styleRules.set(styleSheetId, this.parseStyleRules(newContent));
-
-      const rules = this.styleRules.get(styleSheetId);
+      this.styleRules.set(styleSheetId, rules);
       if (rules) {
         const selectorText = ruleText.slice(0, ruleText.indexOf('{'));
         const selectorLines = selectorText.split('\n');
